@@ -1,0 +1,174 @@
+name: Build Wrong Door APK
+on:
+  push:
+  workflow_dispatch:
+env:
+  # must equal the name of the mod's game folder on your phone
+  GAMEDIR: wdoor
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Extract zips
+        run: |
+          unzip -qo Wrong-Door_SDK.zip -d mod
+          unzip -qo hlsdk-portable-master.zip -d sdk
+          mv "$(dirname "$(find sdk -name mod_options.txt | head -1)")" hlsdk
+          D="$(find mod -path '*/dlls/hl.dsp' ! -path '*/dmc/*' | head -1)"
+          cp -r "$(dirname "$(dirname "$D")")" hlsdk/wdoor
+      - name: Fetch freevgui (GitHub zips leave it empty)
+        run: git clone --depth 1 --recurse-submodules https://github.com/FWGS/freevgui hlsdk/freevgui
+      - name: Port mod code
+        run: |
+          cat > hlsdk/compat.h <<'EOF'
+          #ifdef __cplusplus
+          #include <new>
+          #include <cmath>
+          #include <cstdlib>
+          #endif
+          #include <string.h>
+          #include <strings.h>
+          #include <ctype.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <math.h>
+          #include <sys/stat.h>
+          #include <unistd.h>
+          #define CreateDirectory(p,n) mkdir(p,0777)
+          #include <limits.h>
+          #ifndef min
+          #define min(a,b) (((a)<(b))?(a):(b))
+          #endif
+          #ifndef max
+          #define max(a,b) (((a)>(b))?(a):(b))
+          #endif
+          #define stricmp strcasecmp
+          #define strnicmp strncasecmp
+          #define _stricmp strcasecmp
+          #define _strnicmp strncasecmp
+          #define _snprintf snprintf
+          #define _vsnprintf vsnprintf
+          EOF
+          cat > port.py <<'EOF'
+          import re,os,glob
+          def fix(path):
+              s=open(path,encoding='latin-1').read().replace('\r\n','\n')
+              out=[];cls=None
+              for line in s.split('\n'):
+                  m=re.match(r'^(?![\s/#])[^(=;]*?\b(\w+)\s*::\s*~?\w+\s*\(',line) or re.match(r'^\s*class\s+(\w+)\b(?!.*;)',line)
+                  if m: cls=m.group(1)
+                  def rep(m):
+                      fn,arg=m.group(1),m.group(2)
+                      if arg in('NULL','0','nullptr'): return m.group(0)
+                      if '::' in arg: return '%s( &%s )'%(fn,arg)
+                      return '%s( &%s::%s )'%(fn,cls,arg) if cls else m.group(0)
+                  if not line.lstrip().startswith('#'):
+                      line=re.sub(r'\b(SetThink|SetTouch|SetUse|SetBlocked|SetMoveDone)\s*\(\s*&?\s*((?:\w+\s*::\s*)?\w+)\s*\)',rep,line)
+                  out.append(line)
+              open(path,'w',encoding='latin-1').write('\n'.join(out))
+          for d in ('dlls','pm_shared','game_shared','common','engine','public'):
+              for f in glob.glob(d+'/**/*',recursive=True):
+                  if f.lower().endswith(('.cpp','.h','.c')): fix(f)
+          # lowercase aliases for case-sensitive includes
+          names={}
+          for d in ('dlls','pm_shared','game_shared','common','engine','public'):
+              for f in glob.glob(d+'/*'): names.setdefault(os.path.basename(f).lower(),[]).append(f)
+          for f in glob.glob('*/*'):
+              if f.lower().endswith(('.cpp','.h','.c')):
+                  for inc in re.findall(r'#\s*include\s*"([^"]+)"',open(f,encoding='latin-1').read()):
+                      b=os.path.basename(inc);t=names.get(b.lower())
+                      if t and not any(os.path.basename(x)==b for x in t): 
+                          n=os.path.join(os.path.dirname(t[0]),b)
+                          if not os.path.exists(n): os.symlink(os.path.basename(t[0]),n)
+
+          def sub(f,a,b):
+              s=open(f,encoding='latin-1').read()
+              assert a in s,(f,a)
+              open(f,'w',encoding='latin-1').write(s.replace(a,b))
+          sub('dlls/util.h','#define MAKE_STRING(str)\t((int)str - (int)STRING(0))',
+          '''static inline int MAKE_STRING(const char *s)
+          {
+          	long long d = s - STRING(0);
+          	if (d > 2147483647LL || d < -2147483647LL) return (*g_engfuncs.pfnAllocString)(s);
+          	return (int)d;
+          }''')
+          sub('dlls/weapons.h','\tHasWeapon( CBasePlayerItem','\tint HasWeapon( CBasePlayerItem')
+          sub('dlls/player.h','void CBasePlayer::TabulateAmmo','void TabulateAmmo')
+          s=open('dlls/NPC_houndeye.cpp',encoding='latin-1').read()
+          s=re.sub(r'(?m)^(\s+[\w\* ]+?)CHoundeye::(GetSchedule\w*\s*\([^)]*\)\s*;)',r'\1\2',s)
+          open('dlls/NPC_houndeye.cpp','w',encoding='latin-1').write(s)
+          # MSVC leaked for-loop variables: declare them outside the loop
+          for f,v,lines in (('dlls/animation.cpp','i',[337]),('dlls/cshl623_ent.cpp','i',[1930,1973,2068]),
+           ('dlls/nodes.cpp','i',[684,731,2804,2820,2830,2838,2869,2909,2925,2932,2998,3291,3400,3435]),
+           ('dlls/nodes.cpp','j',[2939]),('dlls/nodes.cpp','iPrime',[2771]),('dlls/nodes.cpp','iFrom',[3076]),('dlls/client.cpp','pc',[282])):
+              L=open(f,encoding='latin-1').read().split('\n')
+              for n in lines:
+                  for k in range(n-1,-1,-1):
+                      m=re.search(r'for\s*\(\s*(int|char\s*\*)\s*'+v+r'\b',L[k])
+                      if m:
+                          t=m.group(1)
+                          L[k]=L[k][:m.start()]+t+' '+v+'; for ('+v+L[k][m.end():]
+                          break
+                      if re.match(r'\s+(int|char)\b[^(]*[\s,\*]'+v+r'\s*[;,=]',L[k]): break
+              open(f,'w',encoding='latin-1').write('\n'.join(L))
+          sub('dlls/NPC_houndeye.cpp','*CHoundeye :: GetSchedule( void );','*GetSchedule( void );')
+          sub('dlls/nodes.cpp','for (iPrime = 0; iPrime < 16; iPrime += 2)','int iPrime; for (iPrime = 0; iPrime < 16; iPrime += 2)')
+
+          # 64-bit fixes for save/load (function pointers are 8 bytes)
+          sub('dlls/util.cpp','NAME_FOR_FUNCTION( *data )','NAME_FOR_FUNCTION( (unsigned long)*(void * const *)data )')
+          sub('dlls/util.cpp','*((int *)pOutputData) = 0;\n\t\t\t\t\t\telse\n\t\t\t\t\t\t\t*((int *)pOutputData) = FUNCTION_FROM_NAME','*((void **)pOutputData) = 0;\n\t\t\t\t\t\telse\n\t\t\t\t\t\t\t*((void **)pOutputData) = (void *)FUNCTION_FROM_NAME')
+          EOF
+          (cd hlsdk/wdoor && python3 ../../port.py)
+          cat > hlsdk/dlls/CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.9)
+          project(SVDLL C CXX)
+          set(SVDLL_LIBRARY server)
+          set(M "${CMAKE_SOURCE_DIR}/wdoor")
+          file(STRINGS "${M}/dlls/hl.dsp" LINES REGEX "^SOURCE=")
+          set(SRCS)
+          foreach(L IN LISTS LINES)
+            string(REGEX REPLACE "^SOURCE=(\\.\\\\)?" "" F "${L}")
+            string(REPLACE "\\" "/" F "${F}")
+            string(STRIP "${F}" F)
+            if(F MATCHES "\\.(cpp|c)$")
+              list(APPEND SRCS "${M}/dlls/${F}")
+            endif()
+          endforeach()
+          add_library(server SHARED ${SRCS})
+          target_include_directories(server BEFORE PRIVATE ${M}/dlls ${M}/engine ${M}/common ${M}/pm_shared ${M}/game_shared ${M}/public)
+          set_property(TARGET server PROPERTY INCLUDE_DIRECTORIES "${M}/dlls;${M}/engine;${M}/common;${M}/pm_shared;${M}/game_shared;${M}/public")
+          target_compile_options(server PRIVATE -O2 -w -fsigned-char -fno-strict-aliasing -ferror-limit=0 -include ${CMAKE_SOURCE_DIR}/compat.h -D_LINUX
+            $<$<COMPILE_LANGUAGE:CXX>:-std=gnu++98 -fno-exceptions -fno-rtti -Wno-c++11-narrowing -Wno-non-pod-varargs>
+            $<$<COMPILE_LANGUAGE:C>:-Wno-implicit-function-declaration -Wno-int-conversion>)
+          target_link_libraries(server m log)
+          set_target_postfix_with_name(server ${SERVER_LIBRARY_NAME})
+          EOF
+      - name: Configure APK
+        run: |
+          cd hlsdk/android
+          sed -i "s|arguments '-DPOLLY=ON'|arguments '-DCLIENT_WEAPONS=OFF', '-D64BIT=ON', '-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-z,max-page-size=16384'\n                abiFilters 'arm64-v8a'|" app/build.gradle
+          sed -i "s|applicationId 'com.example.hlsdk'|applicationId 'su.xash.wrongdoor'|" app/build.gradle
+          X=app/src/main/AndroidManifest.xml
+          sed -i "s|android:label=\"hlsdk-portable\"|android:label=\"Wrong Door\"|; s|android:value=\"valve\"|android:value=\"$GAMEDIR\"|" $X
+          sed -i "s|\"gamedir\", \"valve\"|\"gamedir\", \"$GAMEDIR\"|" app/src/main/java/su/xash/hlsdk/MainActivity.java
+      - name: Build
+        run: |
+          cd hlsdk/android
+          set -o pipefail
+          bash gradlew assembleDebug --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+      - name: Check libraries
+        run: unzip -l hlsdk/android/app/build/outputs/apk/debug/*.apk | grep -E 'libhl_android_arm64|libclient_android_arm64'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WrongDoor-APK
+          path: hlsdk/android/app/build/outputs/apk/debug/*.apk
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-log
+          path: build.log
